@@ -3,8 +3,7 @@ export type ActiveTab =
   | 'explorer'
   | 'principles'
   | 'quiz'
-  | 'chat'
-  | 'library';
+  | 'chat';
 
 export type FutureExtensionSlotId = never;
 
@@ -53,12 +52,6 @@ export const PRIMARY_NAV_SECTIONS: readonly NavSectionItem[] = [
     label: 'Dialogar con el Libro',
     shortLabel: 'Diálogo',
     description: 'Consultas en lenguaje natural con pasajes respaldados del documento.',
-  },
-  {
-    id: 'library',
-    label: 'Mi Biblioteca',
-    shortLabel: 'Biblioteca',
-    description: 'Catálogo personal de libros analizados, búsqueda, respaldos portables y control de almacenamiento.',
   },
 ] as const;
 
