@@ -103,6 +103,7 @@ import {
   saveStage3Cache,
 } from './utils/stage3Storage';
 import { apiUrl, readApiJson } from './utils/api';
+import lecturavivaLogoMarkUrl from './assets/images/lecturaviva-logo-mark.png';
 
 import heroIllustrationUrl from './assets/images/editorial_reading_studio_hero_1794091696482.jpg';
 import synthesisIllustrationUrl from './assets/images/schema_book_synthesis_art_1794091697552.jpg';
@@ -1543,7 +1544,7 @@ export default function App() {
           }}
           className="inline-flex items-center gap-2 text-base sm:text-lg font-extrabold tracking-tight text-blue-900 dark:text-white whitespace-nowrap shrink-0 font-display"
         >
-          <BookOpen className="h-6 sm:h-7 w-6 text-blue-800 dark:text-blue-300 shrink-0" aria-hidden="true" />
+          <img src={lecturavivaLogoMarkUrl} alt="Logotipo de LecturaViva" className="h-6 sm:h-7 w-auto object-contain shrink-0 select-none" draggable={false} />
           <span>
             Lectura<span className="text-orange-600 dark:text-orange-400">Viva</span>
           </span>
