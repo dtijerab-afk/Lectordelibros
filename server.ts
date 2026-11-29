@@ -141,9 +141,8 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
   };
 }
 
-async function startServer() {
+export async function createApp() {
   const app = express();
-  const PORT = Number(process.env.PORT) || 3000;
 
   const defaultAllowedOrigins = [
     'https://dtijerab-afk.github.io',
@@ -1690,7 +1689,15 @@ REGLAS DE REDACCIÓN:
     }
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (process.env.VERCEL) {
+    // In Vercel, serve the production frontend copied into /public by scripts/copy-dist-to-public.mjs.
+    const publicDir = path.resolve(process.cwd(), 'public');
+    app.use(express.static(publicDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(publicDir, 'index.html'));
+    });
+  } else if (process.env.NODE_ENV !== 'production') {
+    // Load Vite only for local development so Vercel serverless never imports Rolldown native bindings.
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1705,9 +1712,17 @@ REGLAS DE REDACCIÓN:
     });
   }
 
+  return app;
+}
+
+const app = await createApp();
+export default app;
+
+// Local development and standalone Node.js / Cloud Run production only.
+// Vercel imports the Express app via api/[...path].ts as a serverless function.
+if (!process.env.VERCEL) {
+  const PORT = Number(process.env.PORT) || 3000;
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`DocuMind AI Server running on http://localhost:${PORT}`);
   });
 }
-
-startServer();
