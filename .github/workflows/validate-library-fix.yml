@@ -1,0 +1,22 @@
+name: Validate Mi Biblioteca
+on:
+  push:
+    branches:
+      - lecturaviva-biblioteca-fix
+  pull_request:
+    branches:
+      - vercel-deployment
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: TypeScript validation
+        run: bun run lint
+      - name: Production build
+        run: bun run build
