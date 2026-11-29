@@ -29,6 +29,7 @@ import {
   Briefcase,
   Target,
   BarChart3,
+  Library,
 } from 'lucide-react';
 import {
   ChapterItem,
@@ -72,10 +73,24 @@ import {
   retrieveRelevantPassages,
 } from './utils/bookRetrieval';
 import {
-  clearBookSession,
-  loadBookSession,
-  saveBookSession,
+  LibraryBookListItem,
+  LibraryBookRecord,
+  StorageEstimateInfo,
+  computeDocumentFingerprint,
+  deleteBook,
+  exportBook,
+  findBookByContentFingerprint,
+  generateBookId,
+  getActiveBookId,
+  getStorageEstimateInfo,
+  importBook,
+  listBooks,
+  migrateLegacyActiveBookIfNeeded,
+  openBook,
+  saveBook,
+  setActiveBookId,
 } from './utils/bookPersistence';
+import { LibraryStudio } from './components/LibraryStudio';
 import ExplainerVideoStudio, {
   GeneratedExplainerVideo,
 } from './components/ExplainerVideoStudio';
@@ -93,6 +108,7 @@ import heroIllustrationUrl from './assets/images/editorial_reading_studio_hero_1
 import synthesisIllustrationUrl from './assets/images/schema_book_synthesis_art_1794091697552.jpg';
 import compassIllustrationUrl from './assets/images/schema_chapter_compass_art_1794091699649.jpg';
 import quizIllustrationUrl from './assets/images/schema_quiz_mastery_art_1794091699280.jpg';
+
 
 const HERO_ILLUSTRATION = heroIllustrationUrl;
 const SYNTHESIS_ILLUSTRATION = synthesisIllustrationUrl;
@@ -227,6 +243,18 @@ export default function App() {
   const [chatInput, setChatInput] = useState<string>('');
   const [isChatLoading, setIsChatLoading] = useState<boolean>(false);
 
+  // Multi-book Library state (Mi Biblioteca — IndexedDB v2)
+  const [activeBookId, setActiveBookIdState] = useState<string | null>(null);
+  const [libraryBooks, setLibraryBooks] = useState<LibraryBookListItem[]>([]);
+  const [storageInfo, setStorageInfo] = useState<StorageEstimateInfo>({
+    usageBytes: null,
+    quotaBytes: null,
+    percentUsed: null,
+  });
+  const [storageQuotaWarning, setStorageQuotaWarning] = useState<string | null>(null);
+  const [libraryNotice, setLibraryNotice] = useState<string | null>(null);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
+
   // Loading & Error Feedback state
   const [loadingMessage, setLoadingMessage] = useState<string>('');
   const [loadingProgress, setLoadingProgress] = useState<number>(0);
@@ -236,76 +264,80 @@ export default function App() {
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const pipelineRunIdRef = useRef<number>(0);
   const hasHydratedPersistenceRef = useRef<boolean>(false);
+  const activeBookIdRef = useRef<string | null>(null);
 
   const hasLoadedBook = Boolean(analysis && documentText.trim().length >= 20);
 
-  // Restore persisted book analysis & progress from IndexedDB on initial mount
-  useEffect(() => {
-    let cancelled = false;
-    loadBookSession()
-      .then((saved) => {
-        if (cancelled) return;
-        if (saved && saved.analysis && saved.documentText?.trim().length >= 20) {
-          const restoredPages =
-            Array.isArray(saved.pages) && saved.pages.length > 0
-              ? saved.pages
-              : buildStructuredDocumentFromText(saved.documentText).pages;
-          const restoredMethod =
-            saved.analysis.coverageReport?.detectionMethod || 'heading_detection';
-          const normalizedChapters = Array.isArray(saved.analysis.chapters)
-            ? saved.analysis.chapters.map((ch) =>
-                ch.status === 'processing' ? { ...ch, status: 'pending' as const } : ch
-              )
-            : [];
-          const recomputedCoverage = computeCoverageReport(
-            restoredPages,
-            normalizedChapters,
-            restoredMethod
-          );
+  const refreshLibraryIndex = async () => {
+    try {
+      const [items, est] = await Promise.all([listBooks(), getStorageEstimateInfo()]);
+      setLibraryBooks(items);
+      setStorageInfo(est);
+    } catch {
+      // Ignore transient storage enumeration errors
+    }
+  };
 
-          setFileName(saved.fileName || saved.analysis.title || 'Libro');
-          setPageCount(saved.pageCount || restoredPages.length);
-          setExtractedPages(restoredPages);
-          setPdfOutline(Array.isArray(saved.outline) ? saved.outline : []);
-          setDetectionMethod(restoredMethod);
-          setDocumentText(saved.documentText);
-          setAnalysis({
-            ...saved.analysis,
-            chapters: normalizedChapters,
-            coverageReport: recomputedCoverage,
-          });
-          setQuestions(Array.isArray(saved.questions) ? saved.questions : []);
-          setSelectedOptions(saved.selectedOptions || {});
-          setOpenAnswersDraft(saved.openAnswersDraft || {});
-          setOpenEvaluations(saved.openEvaluations || {});
-          setExploredChapters(saved.exploredChapters || { 0: true });
-          setCustomChapterAdaptations(saved.customChapterAdaptations || {});
-          setChatMessages(Array.isArray(saved.chatMessages) ? saved.chatMessages : []);
-          setActiveChapterIdx(
-            typeof saved.activeChapterIdx === 'number' ? saved.activeChapterIdx : 0
-          );
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          hasHydratedPersistenceRef.current = true;
-        }
-      });
+  const hydrateBookIntoWorkspace = (
+    saved: LibraryBookRecord,
+    preloadedStage3?: Stage3BookCache | null
+  ) => {
+    const restoredPages =
+      Array.isArray(saved.pages) && saved.pages.length > 0
+        ? saved.pages
+        : buildStructuredDocumentFromText(saved.documentText).pages;
+    const restoredMethod =
+      saved.analysis.coverageReport?.detectionMethod || 'heading_detection';
+    const normalizedChapters = Array.isArray(saved.analysis.chapters)
+      ? saved.analysis.chapters.map((ch) =>
+          ch.status === 'processing' ? { ...ch, status: 'pending' as const } : ch
+        )
+      : [];
+    const recomputedCoverage = computeCoverageReport(
+      restoredPages,
+      normalizedChapters,
+      restoredMethod
+    );
 
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    activeBookIdRef.current = saved.id;
+    setActiveBookIdState(saved.id);
+    setFileName(saved.fileName || saved.analysis.title || 'Libro');
+    setPageCount(saved.pageCount || restoredPages.length);
+    setExtractedPages(restoredPages);
+    setPdfOutline(Array.isArray(saved.outline) ? saved.outline : []);
+    setDetectionMethod(restoredMethod);
+    setDocumentText(saved.documentText);
+    setAnalysis({
+      ...saved.analysis,
+      chapters: normalizedChapters,
+      coverageReport: recomputedCoverage,
+    });
+    setQuestions(Array.isArray(saved.questions) ? saved.questions : []);
+    setSelectedOptions(saved.selectedOptions || {});
+    setOpenAnswersDraft(saved.openAnswersDraft || {});
+    setOpenEvaluations(saved.openEvaluations || {});
+    setExploredChapters(saved.exploredChapters || { 0: true });
+    setCustomChapterAdaptations(saved.customChapterAdaptations || {});
+    setChatMessages(Array.isArray(saved.chatMessages) ? saved.chatMessages : []);
+    setActiveChapterIdx(
+      typeof saved.activeChapterIdx === 'number' ? saved.activeChapterIdx : 0
+    );
+    setCategoryFilter('Todas');
+    setGeneratedVideos({});
+    setErrorMessage('');
+    if (preloadedStage3) {
+      setStage3Cache(preloadedStage3);
+    }
+  };
 
-  // Debounced auto-save to IndexedDB whenever active book analysis or user progress changes
-  useEffect(() => {
-    if (!hasHydratedPersistenceRef.current) return;
+  const flushActiveBookNow = async () => {
     if (!analysis || documentText.trim().length < 20) return;
-
-    const timer = window.setTimeout(() => {
-      saveBookSession({
-        version: 1,
-        savedAt: new Date().toISOString(),
+    const targetId =
+      activeBookIdRef.current ||
+      generateBookId(computeDocumentFingerprint(documentText, fileName || analysis.title || 'Libro'));
+    const res = await saveBook(
+      {
+        id: targetId,
         fileName: fileName || analysis.title || 'Libro',
         pageCount: pageCount || extractedPages.length,
         pages: extractedPages,
@@ -320,7 +352,94 @@ export default function App() {
         customChapterAdaptations,
         chatMessages,
         activeChapterIdx,
-      }).catch(() => {});
+      },
+      { setActive: true }
+    );
+    if (res.ok && res.book) {
+      activeBookIdRef.current = res.book.id;
+      setActiveBookIdState(res.book.id);
+      setStorageQuotaWarning(null);
+    } else if (res.quotaExceeded && res.warning) {
+      setStorageQuotaWarning(res.warning);
+    }
+  };
+
+  // Safe migration of legacy active-book-v1 + restore active book & library index on mount
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        await migrateLegacyActiveBookIfNeeded();
+        const activeId = await getActiveBookId();
+        if (activeId && !cancelled) {
+          const opened = await openBook(activeId);
+          if (opened && !cancelled) {
+            hydrateBookIntoWorkspace(opened.book, opened.stage3Cache);
+          }
+        }
+        if (!cancelled) {
+          await refreshLibraryIndex();
+        }
+      } catch (err) {
+        if (!cancelled) {
+          const message = err instanceof Error ? err.message : 'No se pudo restaurar la biblioteca local.';
+          setLibraryError(`No se pudo restaurar la biblioteca local: ${message}`);
+        }
+      } finally {
+        if (!cancelled) {
+          hasHydratedPersistenceRef.current = true;
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Debounced auto-save to multi-book IndexedDB whenever active book analysis or progress changes
+  useEffect(() => {
+    if (!hasHydratedPersistenceRef.current) return;
+    if (!analysis || documentText.trim().length < 20) return;
+
+    const timer = window.setTimeout(() => {
+      const resolvedId =
+        activeBookIdRef.current ||
+        generateBookId(
+          computeDocumentFingerprint(documentText, fileName || analysis.title || 'Libro')
+        );
+      saveBook(
+        {
+          id: resolvedId,
+          fileName: fileName || analysis.title || 'Libro',
+          pageCount: pageCount || extractedPages.length,
+          pages: extractedPages,
+          outline: pdfOutline,
+          documentText,
+          analysis,
+          questions,
+          selectedOptions,
+          openAnswersDraft,
+          openEvaluations,
+          exploredChapters,
+          customChapterAdaptations,
+          chatMessages,
+          activeChapterIdx,
+        },
+        { setActive: true }
+      )
+        .then((res) => {
+          if (res.ok && res.book) {
+            if (activeBookIdRef.current !== res.book.id) {
+              activeBookIdRef.current = res.book.id;
+              setActiveBookIdState(res.book.id);
+            }
+            setStorageQuotaWarning(null);
+            refreshLibraryIndex().catch(() => {});
+          } else if (res.quotaExceeded && res.warning) {
+            setStorageQuotaWarning(res.warning);
+          }
+        })
+        .catch(() => {});
     }, 450);
 
     return () => window.clearTimeout(timer);
@@ -341,7 +460,7 @@ export default function App() {
     activeChapterIdx,
   ]);
 
-  // Etapa 3: Compute stable fingerprint for the loaded book and hydrate its visual/evaluation cache
+  // Etapa 3: Compute stable fingerprint for the loaded book and hydrate its evaluation & token cache
   const stage3BookFingerprint = analysis ? computeBookFingerprint(analysis) : '';
 
   useEffect(() => {
@@ -375,9 +494,138 @@ export default function App() {
     setStage3Cache((prev) => {
       const base = prev || createEmptyStage3Cache(stage3BookFingerprint, bookTitle);
       const next = updater(base);
-      saveStage3Cache(next).catch(() => {});
+      saveStage3Cache(next)
+        .then(() => refreshLibraryIndex())
+        .catch(() => {});
       return next;
     });
+  };
+
+  // Multi-book Library actions (zero Gemini calls)
+  const handleOpenLibraryBook = async (
+    bookId: string,
+    targetTab: ActiveTab = 'summary'
+  ) => {
+    setLibraryError(null);
+    setLibraryNotice(null);
+    await flushActiveBookNow();
+    const opened = await openBook(bookId);
+    if (!opened) {
+      setLibraryError('No fue posible abrir el libro seleccionado desde el almacenamiento local.');
+      return;
+    }
+    pipelineRunIdRef.current += 1;
+    setLoadingMessage('');
+    setLoadingProgress(0);
+    hydrateBookIntoWorkspace(opened.book, opened.stage3Cache);
+    await refreshLibraryIndex();
+    setActiveTab(targetTab);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleDeleteLibraryBook = async (bookId: string) => {
+    setLibraryError(null);
+    setLibraryNotice(null);
+    const targetBook = libraryBooks.find((b) => b.id === bookId);
+    const ok = await deleteBook(bookId, { deleteStage3: true });
+    if (!ok) {
+      setLibraryError('No se pudo eliminar el libro del almacenamiento local.');
+      return;
+    }
+    if (activeBookIdRef.current === bookId) {
+      pipelineRunIdRef.current += 1;
+      activeBookIdRef.current = null;
+      setActiveBookIdState(null);
+      setFileName('');
+      setPageCount(0);
+      setExtractedPages([]);
+      setPdfOutline([]);
+      setDocumentText('');
+      setAnalysis(null);
+      setQuestions([]);
+      setSelectedOptions({});
+      setOpenAnswersDraft({});
+      setOpenEvaluations({});
+      setChatMessages([]);
+      setExploredChapters({});
+      setCustomChapterAdaptations({});
+      setStage3Cache(null);
+      setGeneratedVideos({});
+    }
+    await refreshLibraryIndex();
+    setLibraryNotice(
+      targetBook
+        ? `"${targetBook.title}" fue eliminado de Mi Biblioteca sin afectar los demás libros.`
+        : 'Libro eliminado de Mi Biblioteca.'
+    );
+  };
+
+  const handleExportLibraryBook = async (bookId: string) => {
+    setLibraryError(null);
+    const exported = await exportBook(bookId);
+    if (!exported) {
+      setLibraryError('No se encontró el libro seleccionado para exportar.');
+      return;
+    }
+    downloadTextFile(exported.suggestedFileName, exported.json, 'application/json;charset=utf-8');
+    setLibraryNotice(
+      `Respaldo exportado: ${exported.suggestedFileName} (incluye análisis, progreso, diálogos y datos de Etapa 3).`
+    );
+  };
+
+  const handleImportLibraryBookFile = async (file: File) => {
+    setLibraryError(null);
+    setLibraryNotice(null);
+    try {
+      const text = await file.text();
+      const res = await importBook(text);
+      if (!res.ok || !res.book) {
+        if (res.quotaExceeded && res.error) {
+          setStorageQuotaWarning(res.error);
+        }
+        setLibraryError(res.error || 'No se pudo importar el respaldo.');
+        return;
+      }
+      await refreshLibraryIndex();
+      setLibraryNotice(
+        res.wasDuplicateUpdate
+          ? `Se actualizó "${res.book.title}" en Mi Biblioteca sin crear duplicados.`
+          : `"${res.book.title}" fue importado correctamente en Mi Biblioteca${res.stage3Restored ? ' junto con sus evaluaciones y tokens.' : '.'}`
+      );
+    } catch {
+      setLibraryError('No se pudo leer el archivo de respaldo seleccionado.');
+    }
+  };
+
+  const handleStartNewBookFromLibrary = async () => {
+    await flushActiveBookNow();
+    pipelineRunIdRef.current += 1;
+    await setActiveBookId(null);
+    activeBookIdRef.current = null;
+    setActiveBookIdState(null);
+    setFileName('');
+    setPageCount(0);
+    setExtractedPages([]);
+    setPdfOutline([]);
+    setDocumentText('');
+    setAnalysis(null);
+    setQuestions([]);
+    setSelectedOptions({});
+    setOpenAnswersDraft({});
+    setOpenEvaluations({});
+    setChatMessages([]);
+    setCategoryFilter('Todas');
+    setActiveChapterIdx(0);
+    setExploredChapters({});
+    setCustomChapterAdaptations({});
+    setCustomAdaptationContext('');
+    setGeneratedVideos({});
+    setErrorMessage('');
+    setLoadingMessage('');
+    setLoadingProgress(0);
+    await refreshLibraryIndex();
+    setActiveTab('summary');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   // Navigate to a tab and scroll smoothly to the top of the workspace
@@ -500,32 +748,9 @@ export default function App() {
     }
   };
 
-  // Clear current book and return to clean empty state
+  // Close active reading session cleanly without deleting saved books from Mi Biblioteca
   const handleClearBook = () => {
-    pipelineRunIdRef.current += 1;
-    clearBookSession().catch(() => {});
-    setFileName('');
-    setPageCount(0);
-    setExtractedPages([]);
-    setPdfOutline([]);
-    setDocumentText('');
-    setAnalysis(null);
-    setQuestions([]);
-    setSelectedOptions({});
-    setOpenAnswersDraft({});
-    setOpenEvaluations({});
-    setChatMessages([]);
-    setCategoryFilter('Todas');
-    setActiveChapterIdx(0);
-    setExploredChapters({});
-    setCustomChapterAdaptations({});
-    setCustomAdaptationContext('');
-    setGeneratedVideos({});
-    setErrorMessage('');
-    setLoadingMessage('');
-    setLoadingProgress(0);
-    setActiveTab('summary');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    void handleStartNewBookFromLibrary();
   };
 
   // Helper: Analyze a single chapter by index (used by progressive pipeline & manual retry)
@@ -642,17 +867,55 @@ export default function App() {
     textToAnalyze: string,
     nameOfBook: string,
     pagesInput?: ExtractedPage[],
-    outlineInput?: PdfOutlineItem[]
+    outlineInput?: PdfOutlineItem[],
+    forceReanalyze = false
   ) => {
     if (!textToAnalyze || textToAnalyze.trim().length < 20) {
       setErrorMessage('Por favor adjunta un libro con contenido válido antes de analizar.');
       return;
     }
 
+    // Flush any currently open book before opening or analyzing another book
+    await flushActiveBookNow();
+
+    // Token protection: reuse existing saved analysis if this exact book is already in Mi Biblioteca
+    if (!forceReanalyze) {
+      const existingSaved = await findBookByContentFingerprint(textToAnalyze, nameOfBook);
+      const existingCompleted =
+        existingSaved?.analysis?.chapters?.filter(
+          (c) => c.status === 'completed' || (!c.status && Boolean(c.analisisDetallado || c.idea))
+        ).length || 0;
+      if (existingSaved && existingCompleted > 0) {
+        const opened = await openBook(existingSaved.id);
+        if (opened) {
+          hydrateBookIntoWorkspace(opened.book, opened.stage3Cache);
+          await refreshLibraryIndex();
+          setLibraryNotice(
+            `"${opened.book.title}" ya estaba en Mi Biblioteca. Se recuperó tu análisis guardado sin consumir nuevos tokens.`
+          );
+          setActiveTab('summary');
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+          return;
+        }
+      }
+    }
+
+    // Assign a dedicated book ID (reusing current ID only on explicit re-analysis)
+    const contentFp = computeDocumentFingerprint(textToAnalyze, nameOfBook);
+    const existingForReanalyze = forceReanalyze
+      ? await findBookByContentFingerprint(textToAnalyze, nameOfBook)
+      : null;
+    const nextBookId =
+      (forceReanalyze && (activeBookIdRef.current || existingForReanalyze?.id)) ||
+      generateBookId(contentFp);
+    activeBookIdRef.current = nextBookId;
+    setActiveBookIdState(nextBookId);
+
     const runId = ++pipelineRunIdRef.current;
     const isCancelled = () => pipelineRunIdRef.current !== runId;
 
     setErrorMessage('');
+    setLibraryNotice(null);
     setLoadingMessage(`Identificando estructura y capítulos completos de "${nameOfBook}"...`);
     setLoadingProgress(38);
 
@@ -1271,16 +1534,19 @@ export default function App() {
           Extensible navigation architecture via PRIMARY_NAV_SECTIONS & UPCOMING_NAV_SLOTS
           ===================================================================== */}
       <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-950/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 px-3.5 sm:px-6 py-3 sm:py-3.5 flex items-center justify-between gap-4 lg:gap-8 no-print">
-        {/* Zone 1: Single text element brand wordmark (Blue primary + Orange accent) */}
+        {/* Zone 1: Brand emblem + wordmark (Blue primary + Orange accent) */}
         <a
           href="#workspace"
           onClick={(e) => {
             e.preventDefault();
             handleNavigateTab('summary');
           }}
-          className="text-base sm:text-lg font-extrabold tracking-tight text-blue-900 dark:text-white whitespace-nowrap shrink-0 font-display"
+          className="inline-flex items-center gap-2 text-base sm:text-lg font-extrabold tracking-tight text-blue-900 dark:text-white whitespace-nowrap shrink-0 font-display"
         >
-          Lectura<span className="text-orange-600 dark:text-orange-400">Viva</span>
+          <BookOpen className="h-6 sm:h-7 w-6 text-blue-800 dark:text-blue-300 shrink-0" aria-hidden="true" />
+          <span>
+            Lectura<span className="text-orange-600 dark:text-orange-400">Viva</span>
+          </span>
         </a>
 
         {/* Zone 2: Organized single-line text navigation links (Desktop lg+) */}
@@ -1361,10 +1627,90 @@ export default function App() {
         })}
       </nav>
 
+      {/* Global storage quota alert if triggered while reading */}
+      {storageQuotaWarning && activeTab !== 'library' && (
+        <div
+          role="alert"
+          className="bg-amber-50 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-800/70 px-4 sm:px-6 py-2.5 text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2 no-print"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>{storageQuotaWarning}</span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleNavigateTab('library')}
+              className="font-semibold underline underline-offset-4 cursor-pointer"
+            >
+              Ir a Mi Biblioteca
+            </button>
+            <button
+              type="button"
+              onClick={() => setStorageQuotaWarning(null)}
+              className="text-amber-800 dark:text-amber-300 hover:underline cursor-pointer"
+            >
+              Ocultar
+            </button>
+          </div>
+        </div>
+      )}
+
+      {libraryNotice && activeTab !== 'library' && (
+        <div className="bg-blue-50 dark:bg-blue-950/50 border-b border-blue-200 dark:border-blue-800/70 px-4 sm:px-6 py-2.5 text-xs text-blue-950 dark:text-blue-100 flex flex-wrap items-center justify-between gap-2 no-print">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />
+            <span>{libraryNotice}</span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleNavigateTab('library')}
+              className="font-semibold underline underline-offset-4 cursor-pointer"
+            >
+              Ver Mi Biblioteca
+            </button>
+            <button
+              type="button"
+              onClick={() => setLibraryNotice(null)}
+              className="text-blue-800 dark:text-blue-300 hover:underline cursor-pointer"
+            >
+              Cerrar
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* =====================================================================
           MAIN WORKSPACE CONTAINER
           ===================================================================== */}
-      {!hasLoadedBook ? (
+      {activeTab === 'library' ? (
+        <main
+          id="workspace"
+          className="max-w-[1280px] w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-8 space-y-5 sm:space-y-7 flex-1"
+        >
+          <ReadingControlsStrip
+            preferences={readingPrefs}
+            onChange={setReadingPrefs}
+            onOpenFontModal={() => setShowReadingSettings(true)}
+          />
+          <LibraryStudio
+            books={libraryBooks}
+            activeBookId={activeBookId}
+            storageInfo={storageInfo}
+            storageWarning={storageQuotaWarning}
+            noticeMessage={libraryNotice}
+            errorMessage={libraryError}
+            onDismissNotice={() => setLibraryNotice(null)}
+            onOpenBook={(bookId) => void handleOpenLibraryBook(bookId, 'summary')}
+            onOpenBookTab={(bookId, tab) => void handleOpenLibraryBook(bookId, tab)}
+            onDeleteBook={(bookId) => void handleDeleteLibraryBook(bookId)}
+            onExportBook={(bookId) => void handleExportLibraryBook(bookId)}
+            onImportBookFile={(file) => void handleImportLibraryBookFile(file)}
+            onStartNewBook={() => void handleStartNewBookFromLibrary()}
+          />
+        </main>
+      ) : !hasLoadedBook ? (
         /* =====================================================================
            TAB-AWARE WORKSPACE BEFORE A BOOK IS LOADED
            All 5 sections ('summary' | 'explorer' | 'principles' | 'quiz' | 'chat')
@@ -2255,7 +2601,8 @@ export default function App() {
                         documentText,
                         analysis?.title || fileName,
                         extractedPages.length > 0 ? extractedPages : undefined,
-                        pdfOutline.length > 0 ? pdfOutline : undefined
+                        pdfOutline.length > 0 ? pdfOutline : undefined,
+                        true
                       )
                     }
                     className="text-slate-600 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-300 underline underline-offset-4 cursor-pointer disabled:opacity-50"
@@ -2265,9 +2612,10 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleClearBook}
-                    className="text-rose-700 dark:text-rose-400 hover:text-rose-900 dark:hover:text-rose-300 font-medium flex items-center gap-1 cursor-pointer"
+                    title="Cierra la vista actual conservando el libro guardado en Mi Biblioteca"
+                    className="text-slate-700 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-300 font-medium flex items-center gap-1 cursor-pointer"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    <Library className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400" />
                     <span>Cerrar libro</span>
                   </button>
                 </div>
@@ -4251,11 +4599,11 @@ export default function App() {
 
       {/* =====================================================================
           NATIVE-STYLE FIXED BOTTOM NAVIGATION BAR FOR MOBILE PHONES
-          5 organized sections fitted 100% to phone screen width with zero overflow
+          6 organized sections (5 study tabs + Mi Biblioteca) fitted cleanly to mobile width
           ===================================================================== */}
       <nav
         aria-label="Navegación móvil"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 px-0.5 pt-1.5 safe-area-pb no-print shadow-[0_-4px_16px_rgba(15,23,42,0.08)] dark:shadow-[0_-4px_16px_rgba(0,0,0,0.4)]"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 grid grid-cols-6 px-0.5 pt-1.5 safe-area-pb no-print shadow-[0_-4px_16px_rgba(15,23,42,0.08)] dark:shadow-[0_-4px_16px_rgba(0,0,0,0.4)]"
       >
         <button
           type="button"
@@ -4370,6 +4718,32 @@ export default function App() {
             <MessageSquare className="w-4 h-4" />
           </div>
           <span className="text-[10px] leading-none">Diálogo</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => handleNavigateTab('library')}
+          className={`flex flex-col items-center justify-center gap-1 py-1.5 rounded-xl transition-colors cursor-pointer ${
+            activeTab === 'library'
+              ? 'text-blue-700 dark:text-blue-300 font-semibold'
+              : 'text-slate-500 dark:text-slate-400'
+          }`}
+        >
+          <div
+            className={`relative p-1 rounded-lg ${
+              activeTab === 'library'
+                ? 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300'
+                : ''
+            }`}
+          >
+            <Library className="w-4 h-4" />
+            {libraryBooks.length > 0 && (
+              <span className="absolute -top-1 -right-2 px-1 py-0.5 text-[9px] font-mono font-bold bg-blue-700 dark:bg-blue-600 text-white rounded-full leading-none">
+                {libraryBooks.length}
+              </span>
+            )}
+          </div>
+          <span className="text-[10px] leading-none">Biblioteca</span>
         </button>
       </nav>
     </div>
