@@ -1036,7 +1036,7 @@ export async function importBook(rawInput: string | LecturaVivaBookBackupV1): Pr
 
   const saveRes = await saveBook(
     {
-      id: existingByFp?.id || book.id,
+      id: existingByFp?.id,
       fileName: book.fileName || book.title || 'Libro importado',
       pageCount: book.pageCount || book.pages?.length || 0,
       pages: Array.isArray(book.pages) ? book.pages : [],
